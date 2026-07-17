@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulsar-autoscaler"
+version = "0.1.0"
+description = "PULSAR: Predictive GPU-autoscaling infrastructure for two-plane vector search (GPU-bound embedding + memory-bound ANN retrieval)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Abhi Mittal" }]
+keywords = [
+    "vector-search",
+    "autoscaling",
+    "gpu",
+    "hnsw",
+    "forecasting",
+    "queueing-theory",
+    "pinecone",
+    "milvus",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+pinecone = ["pinecone>=3.0"]
+milvus = ["pymilvus>=2.4"]
+
+[project.scripts]
+pulsar-sim = "pulsar.sim.run_demo:main"
+
+[tool.setuptools.packages.find]
+include = ["pulsar*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
