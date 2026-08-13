@@ -139,6 +139,27 @@ maps directly onto queryNode replica count. That asymmetry — *you can outsourc
 the memory plane but never the compute plane* — is why the GPU controller is
 the load-bearing half of this project.
 
+## Industrial hardening
+
+Everything above assumes clean sensors, a truthful forecaster, and reliable
+GPUs. Production grants none of those, so PULSAR ships four more layers —
+each one is "what pages an SRE at 3am," turned into a component with tests:
+
+| Layer | Failure it absorbs | Mechanism |
+|---|---|---|
+| `SignalSanitizer` | NaN/±inf from metric relays, negative rates from counter resets, 1e9-qps scrape artifacts, **frozen exporters** | Finite/non-negative guarantee, ratio-bounded steps (real flash crowds pass within ~3 ticks; artifacts don't), exact-repeat freeze detection. Patched samples are marked **untrusted** — used for capacity, never for scale-down or panic evidence |
+| `RegimeDetector` | The forecast being *confidently wrong* (regime change, unmodeled event) | One-sided **CUSUM** on normalized residuals: many small over-forecast errors integrate into a panic signal noise can't fake. Panic = plan on observed demand, boost headroom 1.5×, **freeze scale-down**; exits only after sustained calm |
+| `ErrorBudget` | Hand-tuned headroom being wrong in both directions | SRE-style multi-window (1 h + 6 h) **burn rates** modulate the k in k·σ within [0.5, 3]: burning budget buys insurance, healthy budget shaves cost — asymmetric slopes, auditable piecewise-linear map |
+| `SpotMixPlanner` + `PreemptiblePool` | Spot GPU preemption (correlated, at peak, 120 s notice) | Maximize spot subject to a hard invariant: **on-demand + surviving spot ≥ baseline demand** even if half the spot fleet vanishes at once. Demo: 47% cheaper than all-on-demand, survives a full-zone drill. Preemption = forced drain, never a kill |
+| `AdaptiveEfController` | The 90 s gap where no replica can arrive in time | **Recall as a capacity reserve with zero cold start**: degrade HNSW `ef` down a ladder (128→96→64→32) one rung per tick under pressure, recover one rung per minute with a hysteresis band. Every degraded query is counted — quality loss is never silent |
+
+Guardrails are **on by default** (`PredictiveAutoscaler(..., harden=False)` gives
+the naked loop for study). The edge cases are pinned in
+`tests/test_industrial_edge_cases.py`: NaN storms, counter resets, sustained
+overload at the fleet cap, weeks of zero traffic, 2000-replica Erlang tiers,
+backwards clocks (NTP steps), 500 identical vectors, NaN vectors, float32
+overflow magnitudes, misconfigured season lengths, and DST-style phase jumps.
+
 ## Documentation
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the conceptual analysis in

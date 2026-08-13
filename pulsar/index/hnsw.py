@@ -77,6 +77,12 @@ class HNSWIndex:
         vec = np.asarray(vector, dtype=np.float32)
         if vec.shape != (self.dim,):
             raise ValueError(f"expected shape ({self.dim},), got {vec.shape}")
+        if not np.isfinite(vec).all():
+            # A NaN vector is a graph poison, not a data point: NaN
+            # distances compare False against everything, so the beam
+            # search's heap invariants silently break for every future
+            # query that touches this node. Reject at the door.
+            raise ValueError("vector contains NaN or inf")
 
         idx = len(self._ids)
         if idx >= self._vectors.shape[0]:
@@ -145,6 +151,8 @@ class HNSWIndex:
             raise ValueError("k must be >= 1")
         ef = max(ef, k)
         q = np.asarray(query, dtype=np.float32)
+        if not np.isfinite(q).all():
+            raise ValueError("query contains NaN or inf")
 
         ep = [self._entry]
         for layer in range(self._max_level, 0, -1):

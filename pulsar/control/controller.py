@@ -30,6 +30,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable
 
+from pulsar.control.budget import ErrorBudget
+from pulsar.control.guardrails import RegimeDetector, SignalSanitizer
 from pulsar.control.policy import ScalingDecision, ScalingPolicy
 from pulsar.control.queueing import GpuBatchModel, required_replicas_for_slo
 from pulsar.forecast.ensemble import ForecastEnsemble
@@ -59,22 +61,77 @@ class PredictiveAutoscaler:
     of ticks, so a plane's lookahead in steps is ceil(lead_time / period)+1.
     """
 
+    #: extra headroom multiplier applied while the regime detector is in
+    #: panic — the forecast is known-wrong, so sigma (which lags by its
+    #: half-life) gets a fixed boost until the world becomes explainable.
+    PANIC_HEADROOM_BOOST = 1.5
+
     def __init__(
         self,
         planes: list[PlaneSpec],
         season_length_ticks: int,
         tick_period_s: float = 5.0,
+        *,
+        sanitizer: SignalSanitizer | None = None,
+        regime_detector: RegimeDetector | None = None,
+        error_budget: ErrorBudget | None = None,
+        harden: bool = True,
     ):
         if tick_period_s <= 0:
             raise ValueError("tick_period_s must be positive")
         self.planes = planes
         self.tick_period_s = tick_period_s
         self.forecaster = ForecastEnsemble(season_length=season_length_ticks)
+        # Guardrails default ON (harden=True): a controller that crashes or
+        # orders max fleet on one NaN is not a smaller controller, it is a
+        # broken one. `harden=False` gives the un-guarded loop for study.
+        self.sanitizer = sanitizer if sanitizer is not None else (
+            SignalSanitizer() if harden else None
+        )
+        self.regime_detector = regime_detector if regime_detector is not None else (
+            RegimeDetector() if harden else None
+        )
+        # The budget needs per-tick SLO outcomes the controller cannot
+        # observe itself; it stays None unless the operator wires one in
+        # and feeds it via `error_budget.record(violated)`.
+        self.error_budget = error_budget
+        self._pending_forecast1: float | None = None
+        self.last_signal_reason = "ok"
 
     def tick(self, now: float, arrival_rate: float) -> dict[str, ScalingDecision]:
         """One control step. Returns each plane's decision by name."""
+        # --- guardrail 1: never let raw telemetry touch the models.
+        trusted = True
+        if self.sanitizer is not None:
+            sig = self.sanitizer.sanitize(arrival_rate)
+            arrival_rate = sig.value
+            trusted = sig.trusted
+            self.last_signal_reason = sig.reason
+
+        # --- guardrail 2: score the forecast the controller ACTED on last
+        # tick, in sigmas, and integrate the one-sided evidence (CUSUM).
+        # This must read sigma BEFORE forecaster.update() absorbs y, for the
+        # same honesty reason HoltWinters measures its residual pre-update.
+        in_panic = False
+        if self.regime_detector is not None:
+            if self._pending_forecast1 is not None:
+                sigma_prev = max(self.forecaster.sigma, 1e-9)
+                z = (arrival_rate - self._pending_forecast1) / sigma_prev
+                in_panic = self.regime_detector.observe(z, trusted=trusted)
+            else:
+                in_panic = self.regime_detector.in_panic
+
         self.forecaster.update(arrival_rate)
+        self._pending_forecast1 = self.forecaster.forecast(1)
         sigma = self.forecaster.sigma
+
+        # --- headroom economics: burn the error budget -> buy insurance.
+        budget_mult = (
+            self.error_budget.headroom_multiplier()
+            if self.error_budget is not None
+            else 1.0
+        )
+        panic_mult = self.PANIC_HEADROOM_BOOST if in_panic else 1.0
 
         out: dict[str, ScalingDecision] = {}
         for plane in self.planes:
@@ -85,14 +142,26 @@ class PredictiveAutoscaler:
             # Never plan below what is arriving right now: forecasts can lag
             # reality at the start of an unforeseen surge, and the current
             # rate is the one demand number that is not a guess.
-            demand = max(arrival_rate, peak) + plane.headroom_sigmas * sigma
+            k = plane.headroom_sigmas * budget_mult * panic_mult
+            demand = max(arrival_rate, peak) + k * sigma
             plane.planned_demand = demand
 
             raw_target = plane.capacity_model(demand)
+            if in_panic or not trusted:
+                # Panic: the forecast is provably behind reality — releasing
+                # capacity on its say-so is indefensible. Untrusted signal:
+                # scale-down on patched data is equally indefensible. Both
+                # cases pin the target at no-lower-than-current; scale-UP
+                # remains fully armed.
+                raw_target = max(raw_target, plane.policy.current)
             decision = plane.policy.decide(raw_target, now)
             plane.decision = decision
             out[plane.name] = decision
         return out
+
+    @property
+    def in_panic(self) -> bool:
+        return self.regime_detector.in_panic if self.regime_detector else False
 
 
 def make_default_planes(

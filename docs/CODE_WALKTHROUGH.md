@@ -567,3 +567,177 @@ cannot say *how much* extra is needed, so scale-up crawls in ×1/ρ steps —
 each paying the full 90 s cold start. PULSAR's queueing inversion has no such
 ceiling, which is half the reason it wins; the other half is ordering before
 the wave, not after it.
+
+---
+
+# Hardening modules (added with the industrial edge-case suite)
+
+## 12. `control/guardrails.py`
+
+### `SignalSanitizer.sanitize` — check ordering is the algorithm
+
+```python
+if raw is None or not math.isfinite(raw):
+    return SanitizedSignal(self._last_good, False, "nan-held")       # (1)
+if raw < 0.0:
+    return SanitizedSignal(self._last_good, False, "negative-held")  # (2)
+...
+ceiling = max(self._last_good * self.max_step_ratio,
+              self._last_good + self.absolute_step_floor)            # (3)
+if raw > ceiling:
+    self._last_good = ceiling                                        # (4)
+    return SanitizedSignal(ceiling, False, "spike-clamped")
+...
+if self._repeat_count >= self.freeze_ticks:
+    return SanitizedSignal(raw, False, "frozen-signal")              # (5)
+```
+
+- **(1)** Garbage checks run first because NaN compares false to
+  *everything* — if it reached the `raw > ceiling` comparison it would
+  silently pass as "not a spike" and poison `_last_good`. Held value, not
+  zero: reporting 0 tells the policy demand vanished and arms scale-down.
+- **(2)** A negative rate is a counter reset, and the honest statement is
+  "true rate unknown, non-negative" — the last good value is the best
+  unbiased stand-in. Same anti-zero reasoning as (1).
+- **(3)** Two-part ceiling: the ratio term handles normal levels; the
+  absolute floor handles startup, where last_good=0 makes any ratio
+  ceiling zero and would strangle the first real traffic forever.
+- **(4)** The clamp *advances* `_last_good` to the ceiling — this is what
+  lets a genuine flash crowd win an argument with the sanitizer: 8× per
+  tick compounds through any real magnitude in a few ticks, while a
+  one-tick artifact leaves behind only one tick of 8× over-planning.
+- **(5)** Frozen detection uses *exact float repeats* — real rate
+  estimates jitter in the low bits; only a hung exporter replays bit-
+  identical values. The value is still returned (best available guess);
+  only the trust bit drops.
+
+### `RegimeDetector.observe` — CUSUM plus two guard rules
+
+```python
+if not trusted:
+    return self._panic                                    # (6)
+self._cusum = max(0.0, self._cusum + (z - self.drift_allowance))   # (7)
+...
+if z <= self.drift_allowance:
+    self._calm_streak += 1                                # (8)
+    if self._calm_streak >= self.calm_ticks:
+        self._panic = False
+        self._cusum = 0.0
+else:
+    self._calm_streak = 0
+```
+
+- **(6)** Patched telemetry contributes nothing in either direction:
+  panicking on a sensor failure scales up on fiction; calming down because
+  held values happen to match the forecast ends a real panic blind.
+- **(7)** The `max(0, ·)` is what makes CUSUM one-sided: under-forecast
+  ticks can pay down accumulated evidence to zero but never build a
+  negative reserve — so a surge preceded by a lull is detected just as
+  fast as one from steady state.
+- **(8)** Exit requires `calm_ticks` *consecutive* quiet ticks; one hot
+  tick resets the streak. Exiting on wall-clock (or on S dropping, which
+  the one-sidedness makes slow anyway) would release scale-down mid-surge.
+
+## 13. `control/budget.py` — the eviction-mirror and the two windows
+
+```python
+if len(self._fast) == self.fast_window_ticks and self._fast[0]:
+    self._fast_bad -= 1                                   # (1)
+self._fast.append(violated)
+...
+burn = max(self.burn_rate("fast"), self.burn_rate("slow"))  # (2)
+```
+
+- **(1)** The deque evicts automatically at maxlen; the violation counter
+  must mirror that eviction *before* the append, by peeking at what is
+  about to fall off. Recounting the deque instead would be O(window) per
+  tick — this is O(1) and the reason windows can be hours long.
+- **(2)** Worst window governs. Fast window = "on fire now"; slow window =
+  "slowly bleeding"; each covers the other's blind spot (a bad hour that
+  scrolled off fast; a fresh fire the slow window hasn't felt yet).
+
+The multiplier map is three explicit linear segments (healthy / elevated /
+crisis) with the healthy segment at *half slope* — savings are claimed
+timidly, safety is bought boldly — and hard bounds at both ends so a
+misconfigured SLO cannot zero the safety margin or request infinite fleet.
+
+## 14. `control/spotmix.py` — one inequality, solved for od
+
+```python
+needed_od = math.ceil((baseline - (1.0 - L) * target) / L)   # (1)
+od = min(target, max(self.min_on_demand, needed_od, 0))      # (2)
+```
+
+- **(1)** Derivation: require od + (1−L)·spot ≥ baseline with
+  spot = target − od. Substitute, collect od terms:
+  od·L ≥ baseline − (1−L)·target — one division later, the minimum
+  on-demand count that survives losing fraction L of spot *simultaneously*
+  (the correlated-revocation case, which is the case that happens).
+  `ceil` rounds against optimism.
+- **(2)** Clamps in the right order: never below the absolute floor (a
+  fully-spot fleet can reach ready_count 0 in one revocation wave), never
+  above target. When baseline is small relative to target — i.e. most of
+  the target is σ-headroom — needed_od goes *negative* and the whole
+  surplus rides spot: losing insurance capacity is survivable by
+  definition, so it should be bought at the cheap price.
+
+`PreemptiblePool.preempt_spot` reuses `scale_to` for the revocation —
+preemption *is* a forced scale-down with a deadline, so pending orders
+cancel free and busy workers DRAIN through the notice window. It
+deliberately does **not** auto-replace: re-ordering spot into a zone that
+just reclaimed capacity buys the next preemption; replacement belongs to
+the controller's next tick, with fresh information.
+
+## 15. `control/degradation.py` — the ladder's two clocks
+
+```python
+if pressure >= self.degrade_at and not self.fully_degraded:
+    self._rung += 1                                       # (1)
+    self._last_recover = now                              # (2)
+elif (pressure < self.recover_at                          # (3)
+      and not self.at_full_quality
+      and now - self._last_recover >= self.recover_cooldown_s):
+    self._rung -= 1
+    self._last_recover = now                              # (4)
+```
+
+- **(1)** Down: one rung per tick, no cooldown. Each rung roughly halves
+  beam work, so consecutive ticks can shed 8× work in three ticks — fast
+  enough for any surge, without a special "emergency drop to floor" path.
+- **(2)** Degrading resets the *recovery* clock: fresh degradation is
+  proof the system is not ready to climb, so the next recovery attempt
+  starts its waiting period from now.
+- **(3)** Recovery needs all three: low pressure (below `recover_at`, not
+  merely below `degrade_at` — the gap is the hysteresis band that prevents
+  rung-flapping at the boundary), somewhere to climb to, and an elapsed
+  cooldown.
+- **(4)** Re-arm on every recovered rung: climbing the whole ladder takes
+  `rungs × cooldown` of *sustained* health, so a brief lull inside a storm
+  restores one rung at most, not full quality.
+
+### Controller integration (`controller.tick`, hardened path)
+
+```python
+z = (arrival_rate - self._pending_forecast1) / sigma_prev    # (1)
+in_panic = self.regime_detector.observe(z, trusted=trusted)
+self.forecaster.update(arrival_rate)
+...
+k = plane.headroom_sigmas * budget_mult * panic_mult         # (2)
+...
+if in_panic or not trusted:
+    raw_target = max(raw_target, plane.policy.current)       # (3)
+```
+
+- **(1)** The residual is normalized by sigma *read before*
+  `forecaster.update()` absorbs the observation — the same pre-update
+  honesty rule as Holt-Winters' own residual: score the forecast that was
+  acted on, with the uncertainty that was believed at the time.
+- **(2)** The three headroom factors are orthogonal and multiplicative:
+  per-plane risk appetite (constant, from lead time), budget state (slow,
+  hours), panic (binary, now). Each answers a different question, so none
+  can be folded into another without losing its audit trail.
+- **(3)** Panic/distrust pins the raw target at no-lower-than-current
+  *before* the policy sees it, rather than bypassing the policy: scale-up
+  still flows through the same cooldown machinery, the decision log stays
+  in one place, and the freeze composes with (rather than fights) the
+  policy's own hysteresis.
