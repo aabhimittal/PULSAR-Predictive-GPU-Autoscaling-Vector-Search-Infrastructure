@@ -15,7 +15,9 @@ import argparse
 
 import numpy as np
 
+from pulsar.control.degradation import AdaptiveEfController
 from pulsar.control.queueing import GpuBatchModel
+from pulsar.control.spotmix import PreemptiblePool, SpotMixPlanner
 from pulsar.index.hnsw import HNSWIndex
 from pulsar.sim.simulator import SimConfig, SimResult, simulate
 from pulsar.sim.workload import FlashCrowd, WorkloadModel
@@ -128,6 +130,47 @@ def run_serving_path_demo(seed: int) -> None:
               f"{(1.0 / thr) / base:5.1f}x per item")
 
 
+def run_hardening_demo() -> None:
+    print("\n" + "=" * 78)
+    print("PART 3 — industrial hardening: spot economics + graceful degradation")
+    print("=" * 78)
+
+    # --- spot/on-demand mix + a full-zone preemption drill
+    planner = SpotMixPlanner(spot_loss_budget=0.5,
+                             on_demand_hourly=4.00, spot_hourly=1.20)
+    target, baseline = 12, 8
+    mix = planner.plan(target, baseline)
+    print(f"\n  spot mix for target={target} (baseline demand needs {baseline}):")
+    print(f"    on-demand {mix.on_demand}, spot {mix.spot}"
+          f"  -> ${planner.hourly_cost(mix):.2f}/h,"
+          f" {planner.savings_vs_all_on_demand(mix) * 100:.0f}% cheaper"
+          f" than all-on-demand")
+    surviving = mix.on_demand + (1 - planner.spot_loss_budget) * mix.spot
+    print(f"    invariant: lose 50% of spot simultaneously ->"
+          f" {surviving:.0f} replicas remain >= baseline {baseline}")
+
+    pool = PreemptiblePool(GpuBatchModel(alpha=0.012, beta=0.002, max_batch=32))
+    pool.scale_to(mix, now=0.0)
+    pool.advance(now=90.0)
+    victims = pool.preempt_spot(1.0, now=100.0)   # worse than budgeted
+    pool.advance(now=100.1)
+    print(f"    drill: zone reclaims ALL {victims} spot workers ->"
+          f" {pool.ready_count} on-demand still serving (drain, not kill)")
+
+    # --- adaptive-ef ladder riding a latency spike
+    ctl = AdaptiveEfController(ladder=(128, 96, 64, 32),
+                               recover_cooldown_s=60.0)
+    slo = 0.300
+    print("\n  adaptive-ef ladder during a 5-min latency spike (SLO 300 ms):")
+    print("    t(s)   p99(ms)   pressure   ef")
+    trace = [(0, 150), (60, 270), (65, 290), (70, 290), (120, 200),
+             (200, 120), (270, 110), (340, 100), (410, 100)]
+    for t, p99_ms in trace:
+        ef = ctl.update(p99_ms / 1000.0, slo, now=float(t))
+        print(f"    {t:4d}   {p99_ms:6d}   {p99_ms / 300:7.2f}   {ef:4d}")
+    print(f"    transitions logged: {ctl.transitions}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="PULSAR end-to-end demo")
     parser.add_argument("--seed", type=int, default=7)
@@ -137,6 +180,7 @@ def main() -> None:
     run_autoscaling_comparison(args.seed)
     if not args.skip_serving:
         run_serving_path_demo(args.seed)
+    run_hardening_demo()
 
 
 if __name__ == "__main__":

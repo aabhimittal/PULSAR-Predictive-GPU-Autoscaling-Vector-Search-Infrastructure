@@ -268,3 +268,96 @@ fitted to a profiled encoder, `scale_to()` to be backed by a Kubernetes client.
 Design rule that survives contact with all of these: **the controller consumes
 a demand signal and emits integer targets** — everything vendor-specific stays
 behind `capacity_model` and the actuation edge.
+
+## 9. Industrial hardening: the second 90%
+
+Sections 1–8 describe a controller that is *right* when its inputs are
+right. Production adds the second problem: staying safe when they are not.
+Four layers, each mapped to a real incident class.
+
+### 9.1 The sensor lies (`SignalSanitizer`)
+
+The arrival-rate signal arrives through a metrics pipeline that produces,
+routinely: NaN (empty-window division), negative rates (counter resets),
+absurd one-tick spikes (half-written scrapes), and — most dangerous —
+frozen values from a hung exporter, where every individual sample looks
+plausible. The sanitizer's contract is narrow and total: output is always
+finite, non-negative, and rate-of-change-bounded; and every output carries
+a **trust bit**. The trust bit is the design's center of gravity: patched
+values are still *used* (capacity keeps flowing) but a system may never
+take an aggressive action — scale down, enter or exit panic — on evidence
+it manufactured itself. Distrust quietly converts the controller into a
+hold-what-you-have controller until the sensor heals.
+
+The step-ratio clamp deserves its asymmetry note: it accepts the
+*direction* of a spike immediately and compounds 8× per tick, so a genuine
+flash crowd is fully believed within ~3 ticks, while a one-tick counter
+artifact costs at most one tick of modest over-provisioning. The clamp is
+calibrated to physics ("can demand really 10,000× in five seconds?"), not
+to comfort.
+
+### 9.2 The model lies (`RegimeDetector`)
+
+Forecast + headroom handles the world the model has seen. A regime change
+— product launch, region failover into this region, a bot — produces a
+different signature: the residual becomes *persistently one-sided* while
+each individual tick stays unremarkable. That signature is exactly what a
+one-sided CUSUM integrates: `S = max(0, S + z − k)` accumulates only the
+excess beyond ordinary error, so white noise cancels while a sustained
+1σ shift walks over the threshold in ~10 ticks. Panic mode then makes the
+only defensible moves: stop trusting the forecast downward (scale-down
+frozen), keep trusting it upward, boost headroom by a fixed factor
+(σ itself lags by its half-life — the boost bridges that lag), and exit
+only after `calm_ticks` *consecutive* quiet ticks, because exiting on a
+timer releases capacity mid-surge.
+
+### 9.3 The economics drift (`ErrorBudget`)
+
+The k in k·σ encodes "how afraid are we" — and fear should be a function
+of the SLO account balance, which SRE practice already measures as burn
+rate. Two windows (≈1 h, ≈6 h) because each alone fails in a known way:
+fast-only forgets a bad hour the moment it scrolls off; slow-only reacts
+to a fire an hour late. The worst window governs. The output is a bounded
+multiplier on k, deliberately piecewise-linear: the safety valve must be
+auditable in a postmortem, and the easing below burn=1 runs at half slope
+because claiming savings should be timid while buying safety is not.
+
+### 9.4 The substrate is revocable (`SpotMixPlanner` / `PreemptiblePool`)
+
+Spot GPUs are 60–90% cheaper and can vanish with 120 s notice — and
+revocations correlate (a zonal capacity crunch takes a slab of the fleet
+at once, usually at peak). The planner's single invariant: after losing a
+budgeted fraction L of spot simultaneously, on-demand plus surviving spot
+still covers *baseline* (un-headroomed) demand — then maximize spot within
+that. Algebra: `od ≥ (baseline − (1−L)·spot_total) / L`. Headroom
+capacity rides spot (losing insurance is survivable); baseline rides
+on-demand. Preemption is modeled as a forced scale-down with a deadline —
+drain, never kill — and the pool does *not* auto-replace: re-ordering spot
+into a crunching zone just buys the next preemption, so replacement is the
+controller's next-tick decision with fresh information.
+
+### 9.5 Quality is a capacity reserve (`AdaptiveEfController`)
+
+Every actuator above delivers capacity in seconds-to-minutes. HNSW's `ef`
+delivers it on the *next query*: lowering the beam width sheds real work
+instantly, paying in recall instead of dollars. The ladder degrades fast
+(a rung per tick under pressure — each rung ≈ halves search work) and
+recovers slow (a rung per minute, inside a hysteresis band), mirroring the
+scale-up/scale-down asymmetry in the quality domain. Two rules keep it
+honest: degradation is *accounted* (every reduced-recall query counted —
+silent quality loss is how regressions ship), and the ladder bottoms out
+at an explicit floor rather than degrading to garbage.
+
+### 9.6 What the edge-case suite pins
+
+`tests/test_industrial_edge_cases.py` encodes the incident catalog as
+regression tests: NaN storms and counter resets (fleet held, not zeroed,
+not maxed); scrape spikes (bounded response, fast recovery); sustained
+overload beyond the fleet cap (pinned, numerically sane); weeks of zero
+traffic (floor, finite forecasts); 2000-replica Erlang tiers and p99.9
+targets; backwards clocks in batcher and policy (NTP steps happen);
+adversarial indexes (500 identical vectors, NaN vectors, float32-overflow
+magnitudes, k > corpus); season-length misconfiguration (ensemble refuses
+to let the broken member dominate) and DST-style phase jumps (re-locks
+within seasons). The headline reactive-vs-predictive claim is re-asserted
+*with all guardrails active* — hardening must not cost the win it protects.
